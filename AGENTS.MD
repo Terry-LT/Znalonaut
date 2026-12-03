@@ -10,6 +10,7 @@
 
 - Preserve support for UTF-8 Markdown and Word `.docx` uploads, bold correct choices, and both single-answer and multiple-answer questions when changing parsers or handlers.
 - Keep quiz state per user. Preserve sequential update handling and the checks that reject stale buttons when changing callbacks or scoring.
+- Keep the original question and choice order available for replay. When shuffling choices, remap every correct choice by index so duplicate choice text and multiple correct answers still grade correctly.
 - Update `README.MD` and the `/start` help when changing the upload format or user-facing quiz flow.
 
 ## Verification
