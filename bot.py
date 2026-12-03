@@ -3,10 +3,11 @@
 import logging
 import os
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from html import escape
 from io import BytesIO
 from pathlib import Path
+from random import shuffle
 from uuid import uuid4
 from xml.etree import ElementTree as ET
 from zipfile import BadZipFile, ZipFile
@@ -54,6 +55,26 @@ class Quiz:
     score: int = 0
     message_id: int | None = None
     selected: set[int] = field(default_factory=set)
+    configuring: bool = False
+    shuffle_questions: bool = False
+    shuffle_choices: bool = False
+    source_questions: tuple[Question, ...] = ()
+
+
+def prepare_questions(quiz: Quiz) -> tuple[Question, ...]:
+    questions = list(quiz.questions)
+    if quiz.shuffle_questions:
+        shuffle(questions)
+    if quiz.shuffle_choices:
+        for index, question in enumerate(questions):
+            order = list(range(len(question.options)))
+            shuffle(order)
+            questions[index] = Question(
+                question.text,
+                tuple(question.options[old_index] for old_index in order),
+                tuple(i for i, old_index in enumerate(order) if old_index in question.correct_indices),
+            )
+    return tuple(questions)
 
 
 def validated_question(text, options, correct_indices, location):
@@ -224,8 +245,22 @@ def answer_keyboard(quiz: Quiz) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(rows)
 
 
+def setup_keyboard(quiz: Quiz) -> InlineKeyboardMarkup:
+    prefix = f"quiz:{quiz.run_id}:"
+    questions = "On" if quiz.shuffle_questions else "Off"
+    choices = "On" if quiz.shuffle_choices else "Off"
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton(f"Shuffle questions: {questions}", callback_data=f"{prefix}questions")],
+        [InlineKeyboardButton(f"Shuffle choices: {choices}", callback_data=f"{prefix}choices")],
+        [InlineKeyboardButton("Start quiz", callback_data=f"{prefix}begin")],
+    ])
+
+
 async def send_step(bot, chat_id: int, quiz: Quiz) -> None:
-    if quiz.index == len(quiz.questions):
+    if quiz.configuring:
+        text = f"🧩 <b>Quiz setup</b>\n\nQuestions: {len(quiz.questions)}"
+        keyboard = setup_keyboard(quiz)
+    elif quiz.index == len(quiz.questions):
         total = len(quiz.questions)
         text = "🏁 <b>Quiz complete</b>\n\n"
         text += f"<b>Score: {quiz.score}/{total} ({quiz.score / total:.0%})</b>"
@@ -253,12 +288,25 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         "Mark the correct choice with double asterisks.\n\n"
         "<pre>What is the capital of France?\n- Berlin\n- **Paris**</pre>\n"
         "In Word, put the choices in a list and bold every correct choice.\n\n"
-        "Use /cancel to end your quiz.",
+        "After uploading, choose whether to shuffle questions or choices, then tap <b>Start quiz</b>. "
+        "You can change both settings when you play again.\n\n"
+        "Use /help to see all commands or /cancel to end your quiz.",
         parse_mode=ParseMode.HTML,
     )
     quiz = context.user_data.get("quiz")
     if quiz and quiz.message_id is None:
         await send_step(context.bot, message.chat_id, quiz)
+
+
+async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    await update.effective_message.reply_text(
+        "<b>Quiz commands</b>\n\n"
+        "/start — Show quiz instructions or resume if the next question failed to send.\n"
+        "/help — Show this command list.\n"
+        "/cancel — End the current quiz.\n\n"
+        "Upload a <code>.md</code> or <code>.docx</code> file to start a new quiz.",
+        parse_mode=ParseMode.HTML,
+    )
 
 
 async def cancel(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -310,7 +358,7 @@ async def upload(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await message.reply_text("Telegram could not download the file. Please upload it again.")
         return
 
-    quiz = Quiz(questions)
+    quiz = Quiz(questions, configuring=True)
     await send_step(context.bot, message.chat_id, quiz)
     context.user_data["quiz"] = quiz
 
@@ -330,14 +378,42 @@ async def answer(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await query.answer("This button has expired. Use the latest quiz message.")
         return
 
-    if action == ["retry"] and quiz.index == len(quiz.questions):
+    if quiz.configuring and action in (["questions"], ["choices"]):
         await query.answer()
-        replay = Quiz(quiz.questions)
-        await send_step(context.bot, message.chat_id, replay)
-        context.user_data["quiz"] = replay
+        if action == ["questions"]:
+            updated = replace(quiz, shuffle_questions=not quiz.shuffle_questions)
+        else:
+            updated = replace(quiz, shuffle_choices=not quiz.shuffle_choices)
+        await query.edit_message_reply_markup(reply_markup=setup_keyboard(updated))
+        context.user_data["quiz"] = updated
         return
 
-    if len(action) != 2 or quiz.index >= len(quiz.questions) or action[0] != str(quiz.index):
+    next_quiz = None
+    if quiz.configuring and action == ["begin"]:
+        next_quiz = Quiz(
+            prepare_questions(quiz),
+            shuffle_questions=quiz.shuffle_questions,
+            shuffle_choices=quiz.shuffle_choices,
+            source_questions=quiz.questions,
+        )
+    elif not quiz.configuring and action == ["retry"] and quiz.index == len(quiz.questions):
+        next_quiz = Quiz(
+            quiz.source_questions,
+            configuring=True,
+            shuffle_questions=quiz.shuffle_questions,
+            shuffle_choices=quiz.shuffle_choices,
+        )
+    if next_quiz is not None:
+        await query.answer()
+        await send_step(context.bot, message.chat_id, next_quiz)
+        context.user_data["quiz"] = next_quiz
+        try:
+            await query.edit_message_reply_markup(reply_markup=None)
+        except TelegramError:
+            LOGGER.info("Could not remove the previous quiz keyboard.")
+        return
+
+    if quiz.configuring or len(action) != 2 or quiz.index >= len(quiz.questions) or action[0] != str(quiz.index):
         await query.answer("This button has expired. Use the latest quiz message.")
         return
     question = quiz.questions[quiz.index]
@@ -407,10 +483,12 @@ def main() -> None:
     # Process updates sequentially so rapid clicks cannot score the same answer twice.
     app = Application.builder().token(token).concurrent_updates(False).build()
     app.add_handler(CommandHandler("start", start, filters=filters.ChatType.PRIVATE))
+    app.add_handler(CommandHandler("help", help_command, filters=filters.ChatType.PRIVATE))
     app.add_handler(CommandHandler("cancel", cancel, filters=filters.ChatType.PRIVATE))
     app.add_handler(MessageHandler(filters.ChatType.PRIVATE & filters.Document.ALL, upload))
     app.add_handler(CallbackQueryHandler(
-        answer, pattern=r"^quiz:[a-f0-9]{32}:(?:retry|[0-9]{1,6}:(?:[0-9]{1,2}|submit))$"
+        answer,
+        pattern=r"^quiz:[a-f0-9]{32}:(?:begin|questions|choices|retry|[0-9]{1,6}:(?:[0-9]{1,2}|submit))$",
     ))
     app.add_error_handler(handle_error)
     app.run_polling(allowed_updates=["message", "callback_query"])

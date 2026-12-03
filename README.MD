@@ -29,8 +29,15 @@ Keep the bot running on an internet-connected computer while you practise. Resta
 
 1. Open a private chat with your bot and send `/start` for instructions.
 2. Upload a UTF-8 Markdown (`.md`) or Word (`.docx`) quiz file of 256 KiB or less.
-3. Tap an answer. For questions with several correct answers, select them all and tap **Submit answers**. The bot shows the correct answers after each question and gives you a final score.
-4. Tap **Play Again** to retry, upload a new file to switch quizzes, or send `/cancel` to end the current quiz.
+3. Toggle **Shuffle questions** and **Shuffle choices** independently, then tap **Start quiz**. Both settings are off for new uploads, which keeps the file's order.
+4. Tap an answer. For questions with several correct answers, select them all and tap **Submit answers**. The bot shows the correct answers after each question and gives you a final score.
+5. Tap **Play Again** to return to setup with your previous settings. The bot starts from the original file order and shuffles again wherever enabled. Upload a new file to switch quizzes or send `/cancel` to end the current quiz.
+
+## Commands
+
+- `/start` shows quiz instructions and resumes the quiz if the next message failed to send.
+- `/help` shows all available commands.
+- `/cancel` ends the current quiz.
 
 ## Write a quiz
 
